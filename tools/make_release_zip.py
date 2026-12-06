@@ -38,15 +38,22 @@ def main():
     total = 0
     total_bytes = 0
     with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as z:
-        for base, dirs, files in os.walk(repo):
-            dirs[:] = sorted(d for d in dirs if d not in ignored)
-            for nombre in sorted(files):
-                src = os.path.join(base, nombre)
-                rel = os.path.relpath(src, repo).replace(os.sep, '/')
-                arc = root + '/' + rel
-                z.write(src, arc)
-                total += 1
-                total_bytes += os.path.getsize(src)
+        sys.path.insert(0, os.path.join(repo, 'tools'))
+        from check_clean import git_files
+        listed = git_files(repo)
+        if listed is None:
+            listed = []
+            for base, dirs, files in os.walk(repo):
+                dirs[:] = sorted(d for d in dirs if d not in ignored)
+                if os.path.abspath(base) == repo:
+                    dirs[:] = [d for d in dirs if d not in ('input', 'output', 'deps')]
+                listed += [os.path.relpath(os.path.join(base, n), repo).replace(os.sep, '/') for n in sorted(files)]
+        for rel in listed:
+            src = os.path.join(repo, *rel.split('/'))
+            arc = root + '/' + rel
+            z.write(src, arc)
+            total += 1
+            total_bytes += os.path.getsize(src)
 
     size = os.path.getsize(dst)
     print('release: %s' % dst)

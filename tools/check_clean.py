@@ -50,6 +50,18 @@ EXT_VENDIDA = {
 }
 CARPETAS_PROHIBIDAS = {'generated', 'obj', 'bin', 'build', 'out'}
 CARPETAS_IGNORADAS = {'.git', '__pycache__'}   # the ones Python leaves when running the tools
+CARPETAS_USUARIO = {'input', 'output', 'deps'}  # the user's files and the installer's results (.gitignore)
+
+
+def git_files(repo):
+    """Files Git tracks or would add (not ignored), or None outside a Git checkout."""
+    import subprocess
+    try:
+        out = subprocess.run(['git', '-C', repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                             capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return sorted({p.decode('utf-8') for p in out.split(b'\0') if p and os.path.isfile(os.path.join(repo, p.decode('utf-8')))})
 TEXTO = {'.py', '.md', '.toml', '.json', '.txt', '.cmake', '.cpp', '.h', '.hpp', '.inc', '.hlsl', '.hlsli', '.sh',
          '.ps1', '.yml', '.yaml', '.gitignore', '.in'}
 
@@ -176,13 +188,27 @@ def main():
 
     problemas = []
     archivos = []
-    for base, dirs, files in os.walk(repo):
-        dirs[:] = sorted(d for d in dirs if d not in CARPETAS_IGNORADAS)
-        for d in dirs:
-            if d.lower() in CARPETAS_PROHIBIDAS:
-                problemas.append('forbidden folder: %s' % os.path.relpath(os.path.join(base, d), repo))
-        for nombre in sorted(files):
-            archivos.append(os.path.join(base, nombre))
+    tracked = git_files(repo)
+    if tracked is not None:
+        # What Git would publish (tracked, or new and not ignored): the user's input/, output/ and deps/ and the
+        # downloaded SDK libraries stay out.
+        for rel in tracked:
+            partes = rel.split('/')
+            for d in partes[:-1]:
+                if d.lower() in CARPETAS_PROHIBIDAS:
+                    problemas.append('forbidden folder: %s' % rel)
+                    break
+            archivos.append(os.path.join(repo, *partes))
+    else:
+        for base, dirs, files in os.walk(repo):
+            dirs[:] = sorted(d for d in dirs if d not in CARPETAS_IGNORADAS)
+            if os.path.abspath(base) == repo:
+                dirs[:] = [d for d in dirs if d not in CARPETAS_USUARIO]
+            for d in dirs:
+                if d.lower() in CARPETAS_PROHIBIDAS:
+                    problemas.append('forbidden folder: %s' % os.path.relpath(os.path.join(base, d), repo))
+            for nombre in sorted(files):
+                archivos.append(os.path.join(base, nombre))
 
     hashes = {}
     powerpc = 0

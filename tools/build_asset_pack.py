@@ -39,7 +39,7 @@ def _load_fnv_c():
     lib = os.path.join(root, 'out', 'tools', 'fnv64' + ('.dll' if os.name == 'nt' else '.so'))
     if not os.path.exists(lib):
         os.makedirs(os.path.dirname(lib), exist_ok=True)
-        candidates = [os.environ.get('MTG12_LLVM') and os.path.join(os.environ['MTG12_LLVM'], 'bin', 'clang.exe'),
+        candidates = [os.environ.get('MTG12_CLANG'), os.environ.get('MTG12_LLVM') and os.path.join(os.environ['MTG12_LLVM'], 'bin', 'clang.exe'),
                       os.path.join(root, '..', '_tools', 'llvm', 'bin', 'clang.exe'),
                       shutil.which('clang'), shutil.which('gcc'), shutil.which('cc')]
         for cc in [c for c in candidates if c and os.path.exists(c)]:
@@ -92,6 +92,7 @@ def build(folder, out_dir):
     folder = os.path.abspath(folder)
     base = os.path.join(out_dir or os.path.dirname(folder), os.path.basename(folder))
     pack_path, index_path = base + '.nxpack', base + '.nxidx'
+    os.makedirs(os.path.dirname(pack_path), exist_ok=True)
     items = collect(folder)
     if not items or len(items) > 100000:
         sys.exit('no files, or too many files, to pack')

@@ -1,29 +1,28 @@
 #!/usr/bin/env python3
-"""Installer for the Nintendo Switch port of a Magic: The Gathering - Duels of the Planeswalkers game.
+"""Installer for the Nintendo Switch port of Magic: The Gathering - Duels of the Planeswalkers 2012.
 
-You bring your own, legally bought game files; this script checks them, generates everything that is made from them
-(the recompiled game code, the shaders, the button icons, the patched menu script, the data pack) and builds the folder
-you copy to the SD card.
+The easy way: put your own game packages in the input/ folder and double-click build.bat. This script is what
+build.bat runs:
 
-    python install/install.py --game mtg12 --xex default.xex --xexp default.xexp --data <game folder> /
-        --dlc <folder with the DLC packages> --out <output folder>
+    py -3 install/install.py                      everything, with input/ and settings.ini
 
-Nothing of the game is part of this repository: the files are checked against the SHA-256 table of every game
-(install/games/<id>.json), copied to a staging folder outside the repository, and only read from there afterwards.
+It finds your files in input/ (the Xbox 360 packages as they are, or files already extracted), checks them against
+the SHA-256 table in install/games/mtg12.json, downloads the build dependencies once (tools/fetch_thirdparty.py),
+generates everything that is made from your game (the recompiled code, the shaders, the button icons, the menu
+scripts, the data pack), compiles the NRO and writes output/switch/mtg12-nx/, the folder you copy to the SD card.
 
-    --dry-run          print the steps and their commands, run nothing
-    --only a,b         run only these steps        --skip a,b     run everything but these
-    --stage DIR        staging folder (default: <out>/stage)
-    --jobs N           parallel compile jobs for the NRO
-    --list-steps       the step names and what each one does
+If it stops (no network, a missing tool, the PC was turned off), fix the problem and run it again: finished steps
+are not repeated. Changing the name, author or icon in settings.ini and running it again only rebuilds the NRO.
 
-Python 3.8+ (standard library), plus Pillow and numpy for the button icons and CMake, Ninja, devkitPro and LLVM clang
-for the builds; the tool check at the start says what is missing and how to install it.
+Advanced options (see --help): --input, --out, --name, --author, --icon, --xex/--xexp/--data/--tu/--dlc to give
+the files one by one, --thirdparty/--spirv-cross-source/--sdk for local dependency copies, --only/--skip, --redo,
+--dry-run, --list-steps, --check.
 """
 import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,26 +30,50 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 GAMES = os.path.join(HERE, "games")
+TOOLS = os.path.join(REPO, "tools")
+DEFAULT_INPUT = os.path.join(REPO, "input")
+DEFAULT_OUT = os.path.join(REPO, "output")
+SETTINGS = os.path.join(REPO, "settings.ini")
+# Folders of this repository the installer may write to; .gitignore keeps them out of Git.
+WRITABLE_IN_REPO = ("input", "output", "deps")
 
 STEP_HELP = [
-    ("verify", "check the SHA-256 of the game files you give it"),
-    ("stage", "copy the game files to the staging folder and mount them for the build"),
+    ("deps", "download the build dependencies (only the first time)"),
+    ("verify", "find your game files in input/ and check their SHA-256"),
+    ("stage", "copy the game files and the sources to the work folder"),
     ("icons", "make the PlayStation / Switch button icon variants of Update001.wad"),
-    ("lua", "apply the menu-script operations to your own main menu carousel"),
+    ("lua", "apply the menu-script operations to your own menu scripts"),
     ("pack", "pack the game folder into game_root.nxpack + game_root.nxidx"),
     ("codegen", "build the ReXGlue code generator and translate default.xex to C++"),
     ("shaders", "make deko3d_glsl.bin and Renut's shader cache from the game's shaders"),
-    ("nro", "compile mtg12.nro for the Switch"),
-    ("assemble", "build the SD card folder and print what to copy"),
+    ("nro", "compile mtg12.nro for the Switch, with your name, author and icon"),
+    ("assemble", "build the SD card folder"),
 ]
-
+# Steps whose result is kept in the work folder: they are skipped when they already finished.
+RESUMABLE = ("stage", "icons", "pack", "codegen", "shaders")
 
 STEP_TOOLS = {
-    'verify': (), 'stage': (), 'lua': (), 'pack': (), 'assemble': (),
-    'icons': ('pillow',),
-    'codegen': ('cmake', 'ninja', 'clang'),
-    'shaders': ('cmake', 'ninja', 'clang', 'bash'),
-    'nro': ('cmake', 'ninja', 'devkitpro'),
+    "deps": ("git",),
+    "verify": (), "stage": ("pillow",), "lua": (), "assemble": (),
+    "icons": ("pillow",), "pack": ("pillow",),
+    "codegen": ("cmake", "ninja", "clang", "msvc"),
+    "shaders": ("cmake", "ninja", "clang", "msvc", "devkitpro"),
+    "nro": ("cmake", "ninja", "devkitpro"),
+}
+
+INSTALL_HELP = {
+    "python": "Python 3.8 or newer:  winget install Python.Python.3.12",
+    "git": "Git for Windows:  winget install Git.Git",
+    "pillow": "Python packages:  py -3 -m pip install Pillow numpy xxhash zstandard",
+    "msvc": ("Visual Studio 2022 Build Tools with C++ (gives the Windows libraries, CMake and Ninja):\n"
+             "      winget install Microsoft.VisualStudio.2022.BuildTools --override \"--wait --passive "
+             "--add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Llvm.Clang "
+             "--includeRecommended\""),
+    "cmake": "CMake 3.25+: comes with the Visual Studio Build Tools above (or winget install Kitware.CMake)",
+    "ninja": "Ninja: comes with the Visual Studio Build Tools above (or winget install Ninja-build.Ninja)",
+    "clang": "clang 18+: the \"C++ Clang tools\" component of the Build Tools above (or winget install LLVM.LLVM)",
+    "devkitpro": ("devkitPro with the Switch tools: https://github.com/devkitPro/installer/releases "
+                  "(tick \"Switch Development\"); set DEVKITPRO if it is not in C:\\devkitPro"),
 }
 
 
@@ -69,8 +92,53 @@ def human(n):
         n = n / 1024.0
 
 
-def which(name):
-    return shutil.which(name)
+def inside(path, folder):
+    try:
+        return os.path.commonpath([os.path.abspath(path), os.path.abspath(folder)]) == os.path.abspath(folder)
+    except ValueError:  # different Windows drives
+        return False
+
+
+def is_msys(path):
+    return bool(path) and "/msys2/" in path.replace("\\", "/").lower()
+
+
+def read_settings(path):
+    """settings.ini: `key = value` lines; `;` or `#` start a comment."""
+    values = {}
+    if not os.path.isfile(path):
+        return values
+    with open(path, encoding="utf-8-sig") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line[0] in ";#[" or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[key.strip().lower()] = value
+    return values
+
+
+class Tee:
+    """Writes what the installer prints to the console and to output/build.log."""
+
+    def __init__(self, stream, path):
+        self.stream = stream
+        self.log = open(path, "a", encoding="utf-8", errors="replace")
+
+    def write(self, text):
+        try:
+            self.stream.write(text)
+        except UnicodeEncodeError:
+            encoding = getattr(self.stream, "encoding", None) or "ascii"
+            self.stream.write(text.encode(encoding, "replace").decode(encoding, "replace"))
+        self.log.write(text)
+
+    def flush(self):
+        self.stream.flush()
+        self.log.flush()
 
 
 class Installer:
@@ -79,73 +147,124 @@ class Installer:
         self.dry = args.dry_run
         self.repo = REPO
         self.sdk = os.path.abspath(args.sdk or os.path.join(REPO, "sdk"))
-        self.root = os.path.abspath(args.stage or os.path.join(args.out, "stage"))
-        for destination in (self.root, os.path.abspath(args.out)):
-            try:
-                inside_repo = os.path.commonpath([destination, REPO]) == REPO
-            except ValueError:  # different Windows drives
-                inside_repo = False
-            if inside_repo:
-                raise ValueError("--out and --stage must be outside this repository")
+        self.out = os.path.abspath(args.out)
+        self.root = os.path.abspath(args.stage or os.path.join(self.out, "work"))
+        for destination in (self.root, self.out):
+            if inside(destination, REPO) and not any(inside(destination, os.path.join(REPO, ok))
+                                                     for ok in WRITABLE_IN_REPO):
+                raise SystemExit("--out and --stage must be outside this repository, or under its output/ folder")
         with open(os.path.join(GAMES, args.game + ".json"), encoding="utf-8") as fh:
             self.game = json.load(fh)
-        self.out = os.path.abspath(args.out)
         self.stage_dir = self.root
-        self.gamedata = os.path.join(self.stage_dir, "assets", "game_root")
-        self.sd = os.path.join(self.out, "switch", self.game["sdcard_folder"])
+        self.gamedata = os.path.join(self.root, "assets", "game_root")
+        self.sd_root = os.path.join(self.out, "switch")
+        self.sd = os.path.join(self.sd_root, self.game["sdcard_folder"])
+        self.done_dir = os.path.join(self.root, ".done")
+        self.thirdparty = os.path.abspath(args.thirdparty) if args.thirdparty else os.path.join(REPO, "deps",
+                                                                                                  "app-thirdparty")
+        self.spirv_cross = (os.path.abspath(args.spirv_cross_source) if args.spirv_cross_source
+                            else os.path.join(REPO, "deps", "SPIRV-Cross"))
         self.missing = {}
+        self.host_env = dict(os.environ)
+        self.vs_dir = None
+        self.data_files = {}
+        self.dlc = []
+        self.xex = self.xexp = None
+        self.data_dir = None
+        self.verified = False
 
     # --- plumbing ------------------------------------------------------------------------------------------------
     def say(self, msg):
-        print(msg)
+        print(msg, flush=True)
 
     def step(self, msg):
-        print("")
-        print("== " + msg)
+        print("", flush=True)
+        print("== " + msg, flush=True)
 
-    def run(self, cmd, cwd=None, env=None, what=None):
-        printable = " ".join(cmd)
+    def run(self, cmd, cwd=None, env=None, what=None, host=False):
+        printable = " ".join('"%s"' % c if " " in c else c for c in cmd)
         if what:
             self.say("   " + what)
         self.say("   > " + printable)
         if self.dry:
             return 0
-        full_env = dict(os.environ)
+        full_env = dict(self.host_env if host else os.environ)
         if env:
             full_env.update(env)
         full_env.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", str(self.args.jobs))
-        proc = subprocess.run(cmd, cwd=cwd or self.root, env=full_env)
-        if proc.returncode != 0:
-            sys.exit("command failed (exit %d): %s" % (proc.returncode, printable))
-        return proc.returncode
+        proc = subprocess.Popen(cmd, cwd=cwd or self.root, env=full_env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        for raw in iter(proc.stdout.readline, b""):
+            sys.stdout.write(raw.decode("utf-8", "replace").rstrip("\r\n") + "\n")
+        proc.stdout.close()
+        code = proc.wait()
+        if code != 0:
+            self.fail("command failed (exit %d): %s" % (code, printable))
+        sys.stdout.flush()
+        return code
+
+    def fail(self, message):
+        print("", flush=True)
+        print("ERROR: " + message, flush=True)
+        print("Fix it and run the installer again: the steps that already finished are not repeated.", flush=True)
+        log = os.path.join(self.out, "build.log")
+        if os.path.isfile(log):
+            print("The whole log is in " + log + " (attach it if you ask for help).", flush=True)
+        raise SystemExit(1)
 
     def path(self, key):
         return os.path.join(self.root, self.game["sources"][key])
 
-    def ask_missing(self, needed):
-        missing = [self.missing[k] for k in needed if k in self.missing]
-        if not missing:
+    def is_done(self, name):
+        return os.path.isfile(os.path.join(self.done_dir, name))
+
+    def mark_done(self, name):
+        if self.dry:
             return
-        print('')
-        print('These tools are missing:')
-        for line in missing:
-            print('  - ' + line)
-        print('')
-        print('Install them and run this again. Each step only needs the tools it uses, so --only')
-        print('verify works without them, and --dry-run prints every command without running it.')
+        os.makedirs(self.done_dir, exist_ok=True)
+        with open(os.path.join(self.done_dir, name), "w") as fh:
+            fh.write("ok\n")
+
+    def ask_missing(self, needed):
+        missing = [k for k in needed if k in self.missing]
+        if not missing:
+            return True
+        print("")
+        print("These programs are missing:")
+        for key in missing:
+            print("  - " + self.missing[key])
+            if key in INSTALL_HELP:
+                print("      " + INSTALL_HELP[key])
+        print("")
+        print("Install them, close this window and run the installer again.")
         if not self.dry:
-            sys.exit(2)
+            raise SystemExit(2)
+        return False
 
-    # --- 1. verify -------------------------------------------------------------------------------------------
-    def find_one(self, name, where):
-        for folder in where:
-            if not folder:
-                continue
-            candidate = os.path.join(folder, name)
-            if os.path.isfile(candidate):
-                return candidate
-        return None
+    # --- 0. deps -------------------------------------------------------------------------------------------------
+    def do_deps(self):
+        self.step("build dependencies (downloaded once, then reused)")
+        if self.dry:
+            self.say("   would run tools/fetch_thirdparty.py for whatever is missing")
+            return
+        if TOOLS not in sys.path:
+            sys.path.insert(0, TOOLS)
+        import fetch_thirdparty
+        parts = []
+        if not self.args.sdk:
+            parts.append("sdk")
+        if not self.args.thirdparty:
+            parts.append("app")
+        if not self.args.spirv_cross_source:
+            parts.append("spirv")
+        try:
+            fetch_thirdparty.fetch(parts)
+        except subprocess.CalledProcessError as e:
+            self.fail("a download failed (%s). Check the internet connection." % e)
+        except OSError as e:
+            self.fail("a download failed (%s). Check the internet connection." % e)
 
+    # --- 1. find and verify ----------------------------------------------------------------------------------
     def check_file(self, path, spec, label):
         if path is None:
             return None, "%s: not found" % label
@@ -153,117 +272,239 @@ class Installer:
             return None, "%s: %s does not exist" % (label, path)
         size = os.path.getsize(path)
         if size != spec["size"]:
-            return path, chr(10).join([
+            return path, "\n".join([
                 "%s: %s is %d bytes, expected %d" % (label, os.path.basename(path), size, spec["size"]),
                 "     That is not the file this port was made from: check you picked the right one, or that",
                 "     the copy finished."])
         digest = sha256(path)
         if digest != spec["sha256"]:
-            return path, chr(10).join([
+            return path, "\n".join([
                 "%s: %s has SHA-256 %s, expected %s" % (label, os.path.basename(path), digest, spec["sha256"]),
                 "     A patched or modified copy will not work: use the untouched file."])
         self.say("   ok  %-22s %10s  %s" % (os.path.basename(path), human(size), digest[:16] + "..."))
         return path, None
 
+    def scan_input(self):
+        """Looks through the input folder: Xbox 360 packages (identified by size and SHA-256) and loose files."""
+        folder = os.path.abspath(self.args.input)
+        found = {"base": None, "tu": None, "dlc": {}, "files": {}, "zips": [], "unknown": []}
+        if not os.path.isdir(folder):
+            return folder, found
+        dlc_by_size = {}
+        for spec in self.game["dlc_packages"]:
+            dlc_by_size.setdefault(spec["size"], []).append(spec)
+        wanted = {self.game["requires"]["xex"]["name"].lower(), self.game["requires"]["xexp"]["name"].lower()}
+        wanted |= {spec["name"].lower() for spec in self.game["data_files"]}
+        for base, dirs, files in os.walk(folder):
+            dirs.sort()
+            for name in sorted(files):
+                path = os.path.join(base, name)
+                lower = name.lower()
+                if lower in wanted:
+                    found["files"].setdefault(lower, path)
+                    continue
+                if lower.endswith((".zip", ".7z", ".rar")):
+                    found["zips"].append(path)
+                    continue
+                size = os.path.getsize(path)
+                with open(path, "rb") as fh:
+                    magic = fh.read(4)
+                if magic not in (b"LIVE", b"PIRS", b"CON "):
+                    continue
+                if size == self.game["base_package"]["size"] and sha256(path) == self.game["base_package"]["sha256"]:
+                    found["base"] = path
+                elif ("tu_package" in self.game and size == self.game["tu_package"]["size"]
+                      and sha256(path) == self.game["tu_package"]["sha256"]):
+                    found["tu"] = path
+                elif size in dlc_by_size:
+                    digest = sha256(path)
+                    match = [s for s in dlc_by_size[size] if s["sha256"] == digest]
+                    if match:
+                        found["dlc"][match[0]["id"]] = path
+                    else:
+                        found["unknown"].append(path)
+                else:
+                    found["unknown"].append(path)
+        return folder, found
+
+    def extract(self, package, name):
+        """Extracts a package into the work folder once; the marker records which package it was."""
+        target = os.path.join(self.root, "extracted", name)
+        marker = os.path.join(target, ".package")
+        digest = sha256(package)
+        if os.path.isfile(marker) and open(marker).read().strip() == digest:
+            self.say("   %s already extracted" % name)
+            return target
+        if self.dry:
+            self.say("   would extract %s into %s" % (os.path.basename(package), target))
+            return target
+        if os.path.isdir(target):
+            shutil.rmtree(target)
+        if TOOLS not in sys.path:
+            sys.path.insert(0, TOOLS)
+        import stfs_extract
+        stfs_extract.extract(package, target, log=self.say)
+        with open(marker, "w") as fh:
+            fh.write(digest + "\n")
+        return target
+
     def do_verify(self):
-        self.step("verify the game files")
-        problems = []
+        self.step("find and check your game files")
         a = self.args
-        data_dir = os.path.abspath(a.data) if a.data else None
-        if data_dir and not os.path.isdir(data_dir):
-            sys.exit("--data is not a folder: %s" % data_dir)
-        tu_dirs = [os.path.abspath(a.tu) if a.tu else None,
-                   os.path.dirname(os.path.abspath(a.xexp)) if a.xexp else None,
-                   data_dir]
-        xex = os.path.abspath(a.xex) if a.xex else self.find_one(self.game["requires"]["xex"]["name"], [data_dir])
+        problems = []
+        xex = os.path.abspath(a.xex) if a.xex else None
         xexp = os.path.abspath(a.xexp) if a.xexp else None
-        if xexp is None:
-            problems.append("default.xexp: pass it with --xexp (it comes from the Title Update package)")
+        data_dir = os.path.abspath(a.data) if a.data else None
+        tu_dir = os.path.abspath(a.tu) if a.tu else None
+        dlc_paths = []
+        manual = any((a.xex, a.xexp, a.data, a.tu))
+        if a.data and not os.path.isdir(data_dir):
+            self.fail("--data is not a folder: %s" % data_dir)
+
+        if not manual:
+            folder, found = self.scan_input()
+            self.say("   looking in " + folder)
+            if not os.path.isdir(folder):
+                self.fail("there is no input folder (%s). Create it and put your game files in it: "
+                          "see README.md." % folder)
+            if found["base"]:
+                self.say("   game package:         " + os.path.relpath(found["base"], folder))
+                data_dir = self.extract(found["base"], "game")
+            if found["tu"]:
+                self.say("   Title Update package: " + os.path.relpath(found["tu"], folder))
+                tu_dir = self.extract(found["tu"], "title-update")
+            for lower, path in found["files"].items():
+                if lower == "default.xex" and not found["base"]:
+                    xex = path
+                    data_dir = data_dir or os.path.dirname(path)
+                elif lower == "default.xexp" and not found["tu"]:
+                    xexp = path
+                elif lower == "data_core.wad" and not found["base"]:
+                    data_dir = os.path.dirname(path)
+            dlc_paths = [found["dlc"][k] for k in sorted(found["dlc"])]
+            for z in found["zips"]:
+                self.say("   ignored (compressed: extract it first): " + os.path.relpath(z, folder))
+            for u in found["unknown"]:
+                self.say("   ignored (not a package this port knows): " + os.path.relpath(u, folder))
+            if not found["base"] and not data_dir:
+                problems.append("the game: put the Magic 2012 XBLA package (or its extracted files: default.xex, "
+                                "Data_Core.wad ...) in " + folder)
+            if not found["tu"] and not xexp and not "update001.wad" in found["files"]:
+                problems.append("Title Update #3: put its package (TU_1C422PV_...) or its default.xexp and "
+                                "Update001.wad in " + folder)
+            if "update001.wad" in found["files"] and not tu_dir:
+                tu_dir = os.path.dirname(found["files"]["update001.wad"])
+        elif a.dlc:
+            dlc_dir = os.path.abspath(a.dlc)
+            if not os.path.isdir(dlc_dir):
+                self.fail("--dlc is not a folder: %s" % dlc_dir)
+            for base, _, files in os.walk(dlc_dir):
+                dlc_paths += [os.path.join(base, n) for n in files]
+
+        if xex is None and data_dir:
+            xex = os.path.join(data_dir, self.game["requires"]["xex"]["name"])
+        if xexp is None and tu_dir:
+            xexp = os.path.join(tu_dir, self.game["requires"]["xexp"]["name"])
+        if problems:
+            self.report(problems)
+        if self.dry and not (xex and os.path.isfile(xex)):
+            self.say("   (dry run: the files are not checked)")
+            return
+        search = [d for d in (data_dir, tu_dir, os.path.dirname(xexp) if xexp else None) if d]
         self.xex, err = self.check_file(xex, self.game["requires"]["xex"], "default.xex")
-        if err:
-            problems.append(err)
+        problems += [err] if err else []
         self.xexp, err = self.check_file(xexp, self.game["requires"]["xexp"], "default.xexp (Title Update #3)")
-        if err:
-            problems.append(err)
-        self.data_files = {}
+        problems += [err] if err else []
         for spec in self.game["data_files"]:
-            found = self.find_one(spec["name"], [data_dir] + tu_dirs)
-            path, err = self.check_file(found, spec, spec["name"])
+            path = next((os.path.join(d, spec["name"]) for d in search
+                         if os.path.isfile(os.path.join(d, spec["name"]))), None)
+            path, err = self.check_file(path, spec, spec["name"])
             if err:
                 problems.append(err)
             else:
                 self.data_files[spec["name"]] = path
-        self.dlc = []
-        if a.dlc:
-            dlc_dir = os.path.abspath(a.dlc)
-            if not os.path.isdir(dlc_dir):
-                sys.exit("--dlc is not a folder: %s" % dlc_dir)
-            by_hash = {}
-            for base, _, files in os.walk(dlc_dir):
-                for name in files:
-                    p = os.path.join(base, name)
-                    if self.dry:
-                        by_hash[name] = p
-                        continue
-                    if os.path.getsize(p) in [d["size"] for d in self.game["dlc_packages"]]:
-                        by_hash[sha256(p)] = p
-            for spec in self.game["dlc_packages"]:
-                p = None
-                if self.dry:
-                    p = by_hash.get(spec["package"])
-                else:
-                    p = by_hash.get(spec["sha256"])
-                if p is None:
-                    problems.append("DLC %d (%s): no package with SHA-256 %s under %s"
-                                    % (spec["id"], spec["label"], spec["sha256"][:16] + "...", dlc_dir))
-                    continue
-                self.say("   ok  %-22s %10s  %s" % ("DLC %d %s" % (spec["id"], spec["label"]), human(spec["size"]),
-                                                   spec["sha256"][:16] + "..."))
-                self.dlc.append((spec, p))
-        else:
-            self.say("   (no --dlc: the folder will have no downloadable content)")
+        self.data_dir = data_dir
+
+        by_sha = {s["sha256"]: s for s in self.game["dlc_packages"]}
+        sizes = {s["size"] for s in self.game["dlc_packages"]}
+        for p in dlc_paths:
+            if os.path.getsize(p) in sizes:
+                spec = by_sha.get(sha256(p))
+                if spec and spec not in [s for s, _ in self.dlc]:
+                    self.dlc.append((spec, p))
+        self.dlc.sort(key=lambda item: item[0]["id"])
+        for spec, _ in self.dlc:
+            self.say("   ok  %-22s %10s" % ("DLC %d %s" % (spec["id"], spec["label"]), human(spec["size"])))
+        if not self.dlc:
+            self.say("   (no DLC found: the game works without it)")
         if problems:
-            print("")
-            print("The game files do not match:")
-            for p in problems:
-                print("  * " + p)
-            sys.exit(3)
+            self.report(problems)
         self.say("   all files match")
-        return True
+        self.verified = True
+        self.check_inputs_changed()
+
+    def report(self, problems):
+        print("")
+        print("Your game files are not complete or do not match:")
+        for p in problems:
+            print("  * " + p)
+        print("")
+        print("Put the right files in the input folder (see README.md) and run the installer again.")
+        raise SystemExit(3)
+
+    def check_inputs_changed(self):
+        """A different game file than last time invalidates everything made from it."""
+        fingerprint = "\n".join(sorted([self.game["requires"]["xex"]["sha256"],
+                                        self.game["requires"]["xexp"]["sha256"]] +
+                                       [s["sha256"] for s in self.game["data_files"]]))
+        stamp = os.path.join(self.done_dir, "inputs")
+        if self.dry:
+            return
+        if os.path.isfile(stamp) and open(stamp).read() != fingerprint:
+            self.say("   the game files changed since the last run: everything is rebuilt")
+            for name in RESUMABLE:
+                path = os.path.join(self.done_dir, name)
+                if os.path.isfile(path):
+                    os.remove(path)
+        os.makedirs(self.done_dir, exist_ok=True)
+        with open(stamp, "w") as fh:
+            fh.write(fingerprint)
 
     # --- 2. stage ------------------------------------------------------------------------------------------------
     def do_stage(self):
-        self.step("stage the game files in " + self.stage_dir)
-        data_dir = os.path.abspath(self.args.data) if self.args.data else None
-        self.say("   game data:  " + self.gamedata)
+        self.step("work folder " + self.root)
         if self.dry:
-            self.say("   (would copy the game folder and the verified files there)")
+            self.say("   (would copy app/, tools/, the dependencies and the game files there)")
             return
+        if not os.path.isdir(self.thirdparty):
+            self.fail("the dependencies are not there (%s): run the installer without --skip deps" %
+                      self.thirdparty)
+        for folder in ("plume", "uam", "imgui", "reblue-XenosRecomp"):
+            if not os.path.isdir(os.path.join(self.thirdparty, folder)):
+                self.fail("dependency missing in %s: %s" % (self.thirdparty, folder))
+        dxc = os.path.join(self.thirdparty, "reblue-XenosRecomp", "thirdparty", "dxc-bin", "bin", "x64", "dxc.exe")
+        if os.name == "nt" and not os.path.isfile(dxc):
+            self.fail("the DirectX Shader Compiler is missing: " + dxc)
+        # A stage that did not finish is started over; the extracted packages are kept.
+        for folder in ("app", "tools", "assets", "out", "lua"):
+            target = os.path.join(self.root, folder)
+            if os.path.isdir(target):
+                shutil.rmtree(target)
+        for name in RESUMABLE:
+            path = os.path.join(self.done_dir, name)
+            if os.path.isfile(path):
+                os.remove(path)
         os.makedirs(self.gamedata, exist_ok=True)
         for folder in ("app", "tools"):
-            source = os.path.join(self.repo, folder)
-            target = os.path.join(self.root, folder)
-            if os.path.exists(target):
-                raise ValueError("Work tree exists; choose a new --stage directory: " + target)
-            shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", ".git"))
-        dependencies = self.args.thirdparty
-        if not dependencies or not os.path.isdir(dependencies):
-            raise ValueError("--thirdparty must contain plume, uam, imgui and reblue-XenosRecomp")
-        for folder in ("plume", "uam", "imgui", "reblue-XenosRecomp"):
-            if not os.path.isdir(os.path.join(dependencies, folder)):
-                raise ValueError("Missing --thirdparty dependency: " + folder)
-        dxc = os.path.join(dependencies, "reblue-XenosRecomp", "thirdparty", "dxc-bin", "bin", "x64", "dxc.exe")
-        if os.name == "nt" and not os.path.isfile(dxc):
-            raise ValueError("--thirdparty is missing XenosRecomp's DXC package: " + dxc)
-        shutil.copytree(dependencies, os.path.join(self.root, "app", "thirdparty"))
-        if self.args.icon:
-            from PIL import Image
-            os.makedirs(os.path.join(self.root, "out"), exist_ok=True)
-            with Image.open(self.args.icon) as icon:
-                icon.convert("RGB").resize((256, 256)).save(os.path.join(self.root, "out", "icon.jpg"))
-        if data_dir:
+            shutil.copytree(os.path.join(self.repo, folder), os.path.join(self.root, folder),
+                            ignore=shutil.ignore_patterns("__pycache__", ".git"))
+        self.say("   copying the dependencies")
+        shutil.copytree(self.thirdparty, os.path.join(self.root, "app", "thirdparty"),
+                        ignore=shutil.ignore_patterns(".fetched", ".git"))
+        self.say("   copying your game files")
+        if self.data_dir:
             for name in self.game.get("optional_data", []):
-                source = os.path.join(data_dir, name)
+                source = os.path.join(self.data_dir, name)
                 if os.path.isdir(source):
                     shutil.copytree(source, os.path.join(self.gamedata, name))
                 elif os.path.isfile(source):
@@ -271,16 +512,43 @@ class Installer:
         shutil.copy2(self.xex, os.path.join(self.gamedata, self.game["requires"]["xex"]["name"]))
         shutil.copy2(self.xexp, os.path.join(self.gamedata, self.game["requires"]["xexp"]["name"]))
         for name, path in self.data_files.items():
-            dst = os.path.join(self.gamedata, name)
-            if os.path.abspath(path) != os.path.abspath(dst):
-                shutil.copy2(path, dst)
-        # The manifest reads this work tree directly; the repository is never mounted or modified.
+            shutil.copy2(path, os.path.join(self.gamedata, name))
+        self.mark_done("stage")
+
+    def sync_sources(self):
+        """Brings the work tree's app/ and tools/ up to date with this repository (a newer download of it, say).
+        Only files whose content changed are copied, so the compilers rebuild only what really changed."""
+        if self.dry or not self.is_done("stage"):
+            return
+        changed = 0
+        for folder in ("app", "tools"):
+            source_root = os.path.join(self.repo, folder)
+            for base, dirs, files in os.walk(source_root):
+                dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
+                for name in files:
+                    src = os.path.join(base, name)
+                    dst = os.path.join(self.root, folder, os.path.relpath(src, source_root))
+                    with open(src, "rb") as fh:
+                        data = fh.read()
+                    if os.path.isfile(dst):
+                        with open(dst, "rb") as fh:
+                            if fh.read() == data:
+                                continue
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(src, dst)
+                    changed += 1
+        if changed:
+            self.say("")
+            self.say("== %d source files changed since the last run: updated in the work folder" % changed)
+
+    def staged(self, name):
+        """After the stage step the installer reads only the work folder's copies."""
+        return os.path.join(self.gamedata, name)
 
     # --- 3. icons ------------------------------------------------------------------------------------------------
     def wad_module(self):
-        tools = os.path.join(self.repo, "tools")
-        if tools not in sys.path:
-            sys.path.insert(0, tools)
+        if TOOLS not in sys.path:
+            sys.path.insert(0, TOOLS)
         import wad12
         return wad12
 
@@ -288,10 +556,11 @@ class Installer:
         self.step("button icons generated from your own textures")
         self.run([sys.executable, os.path.join(self.root, "tools", "mtg12_iconos.py"),
                   "--data", self.gamedata, "--out", self.gamedata])
+        self.mark_done("icons")
 
     # --- 4. lua --------------------------------------------------------------------------------------------------
     def do_lua(self):
-        self.step("patched menu script (operations on your own Lua)")
+        self.step("menu scripts (operations on your own Lua)")
         cfg = self.game["lua"]
         wad = self.wad_module()
         work = os.path.join(self.stage_dir, "lua")
@@ -303,7 +572,7 @@ class Installer:
             if not self.dry:
                 entries, _ = wad.leer(wad_path)
                 if mod["entry"] not in entries:
-                    sys.exit("%s has no %s" % (os.path.basename(wad_path), mod["entry"]))
+                    self.fail("%s has no %s" % (os.path.basename(wad_path), mod["entry"]))
                 with open(src, "wb") as fh:
                     fh.write(entries[mod["entry"]])
                 self.say("   %s: %d bytes out of %s" % (mod["module"], len(entries[mod["entry"]]),
@@ -320,7 +589,8 @@ class Installer:
 
         settings = cfg["settings"]
         if not self.dry:
-            sys.path.insert(0, os.path.join(self.repo, "install"))
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
             import menus
             entries, _ = wad.leer(self.data_files[settings["from"]])
             data = menus.build(entries[settings["entry"]])
@@ -331,6 +601,9 @@ class Installer:
             self.say("   would wrap the original Settings bytecode with the port options")
 
     # --- 5. pack -------------------------------------------------------------------------------------------------
+    def pack_outputs(self):
+        return [os.path.join(self.sd, "game_root" + ext) for ext in (".nxpack", ".nxidx")]
+
     def do_pack(self):
         self.step("data pack (game_root.nxpack + .nxidx)")
         out_dir = self.path("asset_pack_dir")
@@ -342,77 +615,111 @@ class Installer:
             base = os.path.join(out_dir, os.path.basename(self.gamedata))
             for ext in (".nxpack", ".nxidx"):
                 shutil.copy2(base + ext, os.path.join(self.sd, "game_root" + ext))
+        self.mark_done("pack")
 
     # --- 6. codegen ----------------------------------------------------------------------------------------------
+    def fresh_build_dir(self, build):
+        """A CMake build folder configured with another compiler cannot be reused: start it over."""
+        cache = os.path.join(build, "CMakeCache.txt")
+        if self.dry or not os.path.isfile(cache):
+            return
+        with open(cache, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        m = re.search(r"^CMAKE_CXX_COMPILER:\w+=(.*)$", text, re.M)
+        if m and os.path.normcase(os.path.abspath(m.group(1).strip())) != os.path.normcase(
+                os.path.abspath(self.clang_pp)):
+            self.say("   the compiler changed since the last run: " + build + " is configured again")
+            shutil.rmtree(build)
+
+    def host_cmake_args(self):
+        return ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_C_COMPILER=" + self.clang, "-DCMAKE_CXX_COMPILER=" + self.clang_pp,
+                "-DCMAKE_C_FLAGS=-march=x86-64-v2", "-DCMAKE_CXX_FLAGS=-march=x86-64-v2",
+                "-DCMAKE_MAKE_PROGRAM=" + self.ninja, "-DPython3_EXECUTABLE=" + sys.executable]
+
     def do_codegen(self):
-        self.step("recompiled game code (ReXGlue code generator)")
+        self.step("recompiled game code (ReXGlue code generator; this takes a while)")
         needed = ("FFmpeg", "sdl3", "glslang", "fmt", "tomlplusplus", "spirv-tools")
         missing = [name for name in needed if not os.path.isdir(os.path.join(self.sdk, "thirdparty", name))]
         if missing and not self.dry:
-            sys.exit("SDK dependencies missing: " + ", ".join(missing) +
-                     ". Run tools/fetch_thirdparty.py before installing.")
+            self.fail("SDK dependencies missing: " + ", ".join(missing) + ". Run the installer without --skip deps.")
         host = self.path("host_build_dir")
-        py = sys.executable
-        cmd = [self.cmake, "-S", self.sdk, "-B", host, "-G", "Ninja",
-               "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=" + self.clang,
-               "-DCMAKE_CXX_COMPILER=" + self.clang_pp,
-               "-DCMAKE_C_FLAGS=-march=x86-64-v2", "-DCMAKE_CXX_FLAGS=-march=x86-64-v2",
-               "-DCMAKE_MAKE_PROGRAM=" + self.ninja, "-DPython3_EXECUTABLE=" + py]
-        self.run(cmd, what="configure the code generator (host build)")
-        self.run([self.cmake, "--build", host, "--target", "rexglue", "-j", str(self.args.jobs)], what="build rexglue")
+        self.fresh_build_dir(host)
+        self.run([self.cmake, "-S", self.sdk, "-B", host] + self.host_cmake_args(),
+                 what="configure the code generator (host build)", host=True)
+        self.run([self.cmake, "--build", host, "--target", "rexglue", "-j", str(self.args.jobs)], what="build rexglue", host=True)
         rexglue = self.find_rexglue(host)
         app = os.path.join(self.root, "app")
+        generated = self.path("generated_dir")
+        if os.path.isdir(generated) and not self.dry:
+            shutil.rmtree(generated)  # an interrupted run: generate again from scratch
         env = {"REX_MAX_JUMP_TABLE_ENTRIES": "4096",
                "REXGLUE_DUMP_IMAGE": os.path.join(self.root, "out", "default_image.bin")}
         self.run([rexglue, "codegen", os.path.basename(self.game["sources"]["manifest"])], cwd=app, env=env,
-                 what="default.xex -> C++ (app/generated)")
-        self.run([py, os.path.join(self.root, "tools", "prepare_codegen.py")], cwd=app,
-                 what="the Magic 2012 worker backoff")
+                 what="default.xex -> C++ (app/generated)", host=True)
+        self.run([sys.executable, os.path.join(self.root, "tools", "prepare_codegen.py")], cwd=app,
+                 what="the Magic 2012 worker backoff", host=True)
         if not self.dry:
-            with open(os.path.join(self.path("generated_dir"), "codegen_profile.txt"), "w") as fh:
+            with open(os.path.join(generated, "codegen_profile.txt"), "w") as fh:
                 fh.write("optimised+worker-backoff")
-        self.rexglue = rexglue
+        self.mark_done("codegen")
 
     def find_rexglue(self, host):
         best = None
-        for base, _, files in os.walk(host):
+        # The SDK's CMake writes its programs to sdk/out/<platform> (ignored by Git), not to the build folder.
+        for base, _, files in [w for root in (host, os.path.join(self.sdk, "out")) for w in os.walk(root)]:
             for name in files:
                 if name in ("rexglue.exe", "rexglue", "rexgluerd.exe", "rexgluerd"):
                     p = os.path.join(base, name)
                     if best is None or os.path.getmtime(p) > os.path.getmtime(best):
                         best = p
         if best is None and not self.dry:
-            sys.exit("the code generator was not built (no rexglue under %s)" % host)
+            self.fail("the code generator was not built (no rexglue under %s)" % host)
         return best or os.path.join(host, "rexglue")
 
     # --- 7. shaders ----------------------------------------------------------------------------------------------
+    def build_shader_tools(self):
+        """SPIRV-Cross (built here with the same compiler) and uam (devkitPro's) for the deko3d shader chain."""
+        tools = os.path.join(self.root, "out", "deko3d_tools")
+        spirv_exe = os.path.join(tools, "spirv-cross-build", "spirv-cross.exe")
+        uam_exe = os.path.join(tools, "uam-build", "uam.exe")
+        if not os.path.isfile(os.path.join(self.spirv_cross, "CMakeLists.txt")) and not self.dry:
+            self.fail("SPIRV-Cross is missing (%s): run the installer without --skip deps" % self.spirv_cross)
+        build = os.path.join(tools, "spirv-cross-build")
+        self.fresh_build_dir(build)
+        self.run([self.cmake, "-S", self.spirv_cross, "-B", build] + self.host_cmake_args() +
+                 ["-DSPIRV_CROSS_ENABLE_TESTS=OFF", "-DSPIRV_CROSS_SHARED=OFF", "-DSPIRV_CROSS_ENABLE_C_API=OFF",
+                  "-DSPIRV_CROSS_CLI=ON"], what="configure SPIRV-Cross", host=True)
+        self.run([self.cmake, "--build", build, "--target", "spirv-cross", "-j", str(self.args.jobs)],
+                 what="build SPIRV-Cross", host=True)
+        if not self.dry:
+            if not os.path.isfile(spirv_exe):
+                self.fail("SPIRV-Cross did not build: no " + spirv_exe)
+            os.makedirs(os.path.dirname(uam_exe), exist_ok=True)
+            shutil.copy2(self.uam, uam_exe)
+        self.run([uam_exe, "--version"], what="uam (devkitPro's deko3d shader compiler)", host=True)
+
     def do_shaders(self):
-        self.step("shaders (deko3d_glsl.bin and Renut's shader cache)")
+        self.step("shaders (deko3d_glsl.bin and Renut's shader cache; this takes a while)")
         py = sys.executable
+        self.build_shader_tools()
         dump = self.path("renut_dump")
         image = os.path.join(self.root, "out", "default_image.bin")
         self.run([py, os.path.join(self.root, "tools", "renut_shader_dump.py"), "--image", image, "--out", dump],
-                 what="the shader containers stored in the game image")
+                 what="the shader containers stored in the game image", host=True)
         self.run([py, os.path.join(self.root, "tools", "shaders_wad.py"),
-                  os.path.join(self.gamedata, "Data_Core.wad"), os.path.join(self.gamedata, "Update001.wad"),
-                  "--out", dump], what="additional shader containers in the game WADs")
+                  self.staged("Data_Core.wad"), self.staged("Update001.wad"),
+                  "--out", dump], what="additional shader containers in the game WADs", host=True)
         app = os.path.join(self.root, "app")
         pc = self.path("pc_build_dir")
         # Build only the host shader target, rather than the complete PC game.
-        self.run([self.cmake, "-S", app, "-B", pc, "-G", "Ninja",
-                  "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=" + self.clang,
-                  "-DCMAKE_CXX_COMPILER=" + self.clang_pp,
-                  "-DCMAKE_C_FLAGS=-march=x86-64-v2", "-DCMAKE_CXX_FLAGS=-march=x86-64-v2",
-                  "-DCMAKE_MAKE_PROGRAM=" + self.ninja, "-DREXSDK_DIR=" + self.sdk,
-                  "-DMTG12_RENUT_RENDERER=ON", "-DMTG12_RENUT_PORT_SHADERS=OFF",
-                  "-DBANJO_RENUT_EARLY_ALPHA=OFF", "-DPython3_EXECUTABLE=" + py, "-DPYTHON_EXECUTABLE=" + py],
-                 what="configure the PC shader toolchain")
+        self.fresh_build_dir(pc)
+        self.run([self.cmake, "-S", app, "-B", pc] + self.host_cmake_args() +
+                 ["-DREXSDK_DIR=" + self.sdk, "-DMTG12_RENUT_RENDERER=ON", "-DMTG12_RENUT_PORT_SHADERS=OFF",
+                  "-DBANJO_RENUT_EARLY_ALPHA=OFF", "-DPYTHON_EXECUTABLE=" + py],
+                 what="configure the PC shader toolchain", host=True)
         self.run([self.cmake, "--build", pc, "--target", "renut_shader_cache_gen", "-j", str(self.args.jobs)],
-                 what="build XenosRecomp and the shader metadata")
-        if not self.args.spirv_cross_source:
-            sys.exit("--spirv-cross-source is required to build the host shader tools")
-        self.run([self.bash, "tools/deko3d_build_tools.sh", os.path.abspath(self.args.spirv_cross_source)],
-                 what="build uam and SPIRV-Cross")
+                 what="build XenosRecomp and the shader metadata", host=True)
         xenos = os.path.join(pc, "xenos_recomp", "build", "XenosRecomp", "XenosRecomp.exe")
         glsl = os.path.join(self.path("shader_dir"), "glsl")
         spirv = os.path.join(self.path("shader_dir"), "spirv")
@@ -420,29 +727,84 @@ class Installer:
         env = {"BANJO_DEKO3D_SPIRV_DIR": spirv}
         self.run([xenos, dump, cache,
                   os.path.join(self.root, "app", "thirdparty", "reblue-XenosRecomp", "XenosRecomp", "shader_common.h")],
-                 env=env, what="the game's shaders -> SPIR-V + HLSL")
+                 env=env, what="the game's shaders -> SPIR-V + HLSL", host=True)
         self.run([py, os.path.join(self.root, "tools", "deko3d_shaders.py"), "--spirv", spirv,
-                  "--out", self.path("shader_dir"), "--jobs", str(self.args.jobs)], what="SPIR-V -> GLSL")
+                  "--out", self.path("shader_dir"), "--jobs", str(self.args.jobs)], what="SPIR-V -> GLSL", host=True)
         self.run([py, os.path.join(self.root, "tools", "deko3d_glsl_opt.py"), "--in", glsl,
                   "--out", os.path.join(self.path("shader_dir"), "glsl_opt"), "--check"],
-                 what="the GLSL clean-up")
+                 what="the GLSL clean-up", host=True)
         self.run([py, os.path.join(self.root, "tools", "deko3d_shader_package.py"), "--glsl",
                   os.path.join(self.path("shader_dir"), "glsl_opt"), "--out", self.path("renut_switch")],
-                 what="the GLSL package's source (deko3d_glsl_switch.cpp)")
+                 what="the GLSL package's source (deko3d_glsl_switch.cpp)", host=True)
         self.run([py, os.path.join(self.root, "tools", "renut_switch_shader_cache.py")],
-                 what="Renut's shader cache for the Switch, from the PC build")
+                 what="Renut's shader cache for the Switch, from the PC build", host=True)
         self.run([py, os.path.join(self.root, "tools", "renut_release_shaders.py"), "--glsl",
                   os.path.join(self.path("shader_dir"), "glsl_opt")],
-                 what="the shader table without SPIR-V and sd/deko3d_glsl.bin")
+                 what="the shader table without SPIR-V and sd/deko3d_glsl.bin", host=True)
+        self.mark_done("shaders")
 
     # --- 8. nro --------------------------------------------------------------------------------------------------
+    def nro_identity(self):
+        """Name, author and icon of the homebrew menu entry: command line, then settings.ini, then defaults."""
+        settings = read_settings(self.args.settings)
+        name = self.args.name or settings.get("name") or "Magic 2012"
+        author = self.args.author or settings.get("author") or "Nispero"
+        icon = self.args.icon or settings.get("icon") or ""
+        if icon and not os.path.isabs(icon):
+            icon = os.path.join(os.path.dirname(os.path.abspath(self.args.settings)), icon)
+        if not icon:
+            folder = os.path.abspath(self.args.input)
+            for ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp"):
+                candidate = os.path.join(folder, "icon" + ext)
+                if os.path.isfile(candidate):
+                    icon = candidate
+                    break
+        for label, value, limit in (("name", name, 0x1FF), ("author", author, 0xFF)):
+            if len(value.encode("utf-8")) > limit:
+                self.fail("the %s in settings.ini is too long (at most %d bytes)" % (label, limit))
+            if '"' in value or "\\" in value:
+                self.fail("the %s in settings.ini cannot contain \" or \\" % label)
+        if icon and not os.path.isfile(icon):
+            self.fail("the icon file does not exist: " + icon)
+        return name, author, icon
+
+    def prepare_icon(self, icon):
+        """Your icon, cropped to a square and saved as the 256x256 JPEG the homebrew menu shows."""
+        target = os.path.join(self.root, "out", "icon.jpg")
+        if self.dry:
+            return
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if not icon:
+            if os.path.isfile(target):
+                os.remove(target)
+            return
+        from PIL import Image, ImageOps
+        with Image.open(icon) as image:
+            image = ImageOps.exif_transpose(image)
+            if image.mode in ("RGBA", "LA", "P"):
+                image = image.convert("RGBA")
+                background = Image.new("RGBA", image.size, (0, 0, 0, 255))
+                background.alpha_composite(image)
+                image = background
+            square = ImageOps.fit(image.convert("RGB"), (256, 256), Image.LANCZOS)
+            data_path = target + ".new"
+            square.save(data_path, "JPEG", quality=92)
+        # Replaced only when it changed, so an unchanged icon does not relink the NRO.
+        if os.path.isfile(target) and open(target, "rb").read() == open(data_path, "rb").read():
+            os.remove(data_path)
+        else:
+            os.replace(data_path, target)
+
     def do_nro(self):
-        self.step("the NRO (devkitA64, Ninja)")
+        name, author, icon = self.nro_identity()
+        self.step("the NRO (devkitA64; the first time this takes a long while)")
+        self.say("   name: %s   author: %s   icon: %s" % (name, author, icon or "(devkitPro's default icon)"))
+        self.prepare_icon(icon)
         build = self.path("build_dir")
         defines = ["-DMTG12_NATIVE_RENDERER=OFF", "-DMTG12_RENUT_RENDERER=ON", "-DMTG12_RENUT_PORT_SHADERS=OFF",
                    "-DMTG12_RENUT_RELEASE_SHADERS=ON", "-DMTG12_SWITCH_LTO=OFF", "-DMTG12_PGO=",
-                   "-DREXSDK_DIR=" + self.sdk,
-                   "-DREXGLUE_SWITCH_NVK_SDK=" + (self.nvk or "")]
+                   "-DREXSDK_DIR=" + self.sdk, "-DREXGLUE_SWITCH_NVK_SDK=" + (self.nvk or ""),
+                   "-DMTG12_NRO_NAME=" + name, "-DMTG12_NRO_AUTHOR=" + author]
         cmd = [self.cmake, "-S", os.path.join(self.root, "app"), "-B", build, "-G", "Ninja",
                "-DCMAKE_BUILD_TYPE=Release",
                "-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(self.root, "tools", "switch", "cmake",
@@ -452,18 +814,46 @@ class Installer:
         self.run(cmd, what="configure for the console")
         self.run([self.cmake, "--build", build, "-j", str(self.args.jobs)], what="compile mtg12.nro")
 
+    def write_nacp_title(self, nro, name, author):
+        """Writes name and author into every language entry of the NRO's NACP as UTF-8, which is what the Homebrew
+        Menu reads. (The command line of the build tools on Windows is not UTF-8, so letters like n-tilde or accents
+        would come out garbled.)"""
+        import struct
+        with open(nro, "r+b") as fh:
+            data = fh.read()
+            size = struct.unpack_from("<I", data, 0x18)[0]
+            if data[size:size + 4] != b"ASET":
+                self.fail("the NRO has no asset section: " + nro)
+            nacp_off, nacp_size = struct.unpack_from("<QQ", data, size + 0x18)
+            if nacp_size < 0x3000:
+                self.fail("the NRO has no NACP: " + nro)
+            raw_name = name.encode("utf-8")[:0x1FF]
+            raw_author = author.encode("utf-8")[:0xFF]
+            for lang in range(16):
+                entry = size + nacp_off + lang * 0x300
+                fh.seek(entry)
+                fh.write(raw_name + b"\0" * (0x200 - len(raw_name)))
+                fh.write(raw_author + b"\0" * (0x100 - len(raw_author)))
+
     # --- 9. assemble ---------------------------------------------------------------------------------------------
     def do_assemble(self):
         self.step("the SD card folder: " + self.sd)
         nro = os.path.join(self.path("build_dir"), self.game["nro"])
         if not self.dry:
+            if not os.path.isfile(nro):
+                self.fail("the NRO was not built: " + nro)
+            missing = [p for p in self.pack_outputs() if not os.path.isfile(p)]
+            if missing:
+                self.fail("the data pack is missing from the SD folder; run again with --redo pack")
             os.makedirs(self.sd, exist_ok=True)
             shutil.copy2(nro, os.path.join(self.sd, self.game["nro"]))
+            name, author, _ = self.nro_identity()
+            self.write_nacp_title(os.path.join(self.sd, self.game["nro"]), name, author)
             glsl = os.path.join(self.path("renut_release"), "sd", "deko3d_glsl.bin")
             if os.path.isfile(glsl):
                 shutil.copy2(glsl, os.path.join(self.sd, "deko3d_glsl.bin"))
             else:
-                sys.exit("Required shader package is missing: " + glsl)
+                self.fail("Required shader package is missing: " + glsl)
             cfg = self.game["switch_config"]
             lines = ["# " + self.game["title"] + " for the Nintendo Switch: your options.",
                      "# Written by the installer; the game also writes this file at its first start when it is missing.",
@@ -476,26 +866,25 @@ class Installer:
                 else:
                     lines.append("%s = %s" % (key, value))
             with open(os.path.join(self.sd, cfg["toml"]), "w", encoding="utf-8") as fh:
-                fh.write(chr(10).join(lines) + chr(10))
+                fh.write("\n".join(lines) + "\n")
+            dlc_dir = os.path.join(self.sd, "dlc")
+            if os.path.isdir(dlc_dir):
+                shutil.rmtree(dlc_dir)
             if self.dlc:
-                dlc_dir = os.path.join(self.sd, "dlc")
                 os.makedirs(dlc_dir, exist_ok=True)
                 for spec, path in self.dlc:
                     shutil.copy2(path, os.path.join(dlc_dir, spec["package"]))
-        if not self.dry:
-            manifest = os.path.join(self.out, "switch", "SHA256_mtg12-nx.txt")
+            manifest = os.path.join(self.sd_root, "SHA256_" + self.game["sdcard_folder"] + ".txt")
             with open(manifest, "w", encoding="ascii") as stream:
                 for base, dirs, files in os.walk(self.sd):
                     dirs.sort()
                     for name in sorted(files):
                         file_path = os.path.join(base, name)
                         rel = os.path.relpath(file_path, self.sd).replace(os.sep, "/")
-                        stream.write(sha256(file_path) + " *./" + rel + chr(10))
+                        stream.write(sha256(file_path) + " *./" + rel + "\n")
         self.show_sd_folder()
 
     def show_sd_folder(self):
-        self.say("")
-        self.say("Copy this folder to the SD card:  sdmc:/switch/" + self.game["sdcard_folder"] + "/")
         self.say("")
         if os.path.isdir(self.sd):
             total = 0
@@ -511,80 +900,187 @@ class Installer:
             self.say("")
             self.say("   %-42s %10s" % ("total", human(total)))
         self.say("")
-        self.say("Launch it with a title takeover (hold R on a installed game and open the Homebrew Menu) or a")
-        self.say("forwarder: from the Album applet it does not get enough memory. Copy the files over the ones on")
-        self.say("the card, do not delete the folder: your settings and saved games live in it.")
+        self.say("READY. Copy the folder")
+        self.say("    " + self.sd)
+        self.say("to the SD card as  sdmc:/switch/" + self.game["sdcard_folder"] + "/")
+        self.say("(or copy the whole 'switch' folder to the root of the SD card).")
+        self.say("")
+        self.say("Start it with a title takeover: hold R while you open any installed game, then pick it in the")
+        self.say("Homebrew Menu. From the Album it does not get enough memory. When you update, copy the new files")
+        self.say("over the old ones; do not delete the folder on the SD card: your saves and settings live in it.")
 
     # --- toolchain -----------------------------------------------------------------------------------------------
+    def vs_installs(self):
+        vswhere = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                               "Microsoft Visual Studio", "Installer", "vswhere.exe")
+        if not os.path.isfile(vswhere):
+            return []
+        try:
+            out = subprocess.run([vswhere, "-all", "-products", "*", "-sort", "-requires",
+                                  "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                                  "-property", "installationPath"], capture_output=True, text=True).stdout
+        except OSError:
+            return []
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def load_vs_environment(self, installs):
+        """The environment of a Visual Studio x64 developer prompt (INCLUDE, LIB, PATH): the PC-side builds need
+        the Windows headers and libraries, which clang only finds reliably there."""
+        self.host_env = dict(os.environ)
+        for vs in installs:
+            vcvars = os.path.join(vs, "VC", "Auxiliary", "Build", "vcvars64.bat")
+            if not os.path.isfile(vcvars):
+                continue
+            try:
+                out = subprocess.run('cmd /s /c ""%s" >nul 2>&1 && set"' % vcvars, capture_output=True,
+                                     text=True, errors="replace", shell=False).stdout
+            except OSError:
+                continue
+            env = {}
+            for line in out.splitlines():
+                if "=" in line and not line.startswith("="):
+                    key, value = line.split("=", 1)
+                    env[key] = value
+            if env.get("INCLUDE") and env.get("LIB"):
+                self.host_env = env
+                self.vs_dir = vs
+                return True
+        return False
+
+    def clang_version(self, clang):
+        """The major version, or None if it is not a usable clang: on Windows it must target the Visual Studio
+        libraries (official LLVM or Visual Studio's own clang), not MinGW."""
+        try:
+            out = subprocess.run([clang, "--version"], capture_output=True, text=True).stdout
+        except OSError:
+            return None
+        m = re.search(r"clang version (\d+)", out)
+        target = re.search(r"Target:\s*(\S+)", out)
+        if os.name == "nt" and target and "msvc" not in target.group(1):
+            return None
+        return int(m.group(1)) if m else None
+
     def find_toolchain(self):
-        self.cmake = os.environ.get('CMAKE') or which('cmake')
-        self.ninja = os.environ.get('NINJA') or which('ninja')
-        self.clang = os.environ.get('MTG12_CLANG') or which('clang')
-        self.clang_pp = os.environ.get('MTG12_CLANGXX') or which('clang++')
-        self.bash = os.environ.get('MTG12_BASH') or which('bash')
-        self.nvk = os.environ.get('MTG12_NVK_SDK') or ''
-        vs = os.environ.get('MTG12_VSDIR') or 'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools'
-        cm = os.path.join(vs, 'Common7', 'IDE', 'CommonExtensions', 'Microsoft', 'CMake')
-        if (not self.cmake or '/msys2/usr/bin/' in self.cmake.replace(chr(92), '/').lower()) and os.path.isfile(os.path.join(cm, 'CMake', 'bin', 'cmake.exe')):
-            self.cmake = os.path.join(cm, 'CMake', 'bin', 'cmake.exe')
-        if (not self.ninja or '/msys2/usr/bin/' in self.ninja.replace(chr(92), '/').lower()) and os.path.isfile(os.path.join(cm, 'Ninja', 'ninja.exe')):
-            self.ninja = os.path.join(cm, 'Ninja', 'ninja.exe')
-        devkit = os.environ.get('DEVKITPRO') or 'C:/devkitPro'
-        if os.name == 'nt' and devkit.startswith('/opt/'):
-            # devkitPro's installer sets the MSYS path; CMake on Windows cannot use it.
-            devkit = 'C:/devkitPro'
-        if not os.path.isdir(devkit) and os.path.isdir('/opt/devkitpro'):
-            devkit = '/opt/devkitpro'
+        env = os.environ.get
+        vs = self.vs_installs() if os.name == "nt" else []
+        self.vs_dir = None
+        if not (os.name == "nt" and self.load_vs_environment(vs)):
+            self.host_env = dict(os.environ)
+        vs_cmake = [os.path.join(v, "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake") for v in vs]
+
+        def first(candidates):
+            for c in candidates:
+                if c and os.path.isfile(c) and not is_msys(c):
+                    return c
+            return None
+
+        exe = ".exe" if os.name == "nt" else ""
+        self.cmake = first([env("CMAKE"), shutil.which("cmake")] +
+                           [os.path.join(c, "CMake", "bin", "cmake.exe") for c in vs_cmake] +
+                           [r"C:\Program Files\CMake\bin\cmake.exe"])
+        self.ninja = first([env("NINJA"), shutil.which("ninja")] +
+                           [os.path.join(c, "Ninja", "ninja.exe") for c in vs_cmake])
+        clang_dirs = [None, r"C:\Program Files\LLVM\bin"] + [os.path.join(v, "VC", "Tools", "Llvm", "x64", "bin")
+                                                             for v in vs]
+        self.clang = self.clang_pp = None
+        for d in clang_dirs:
+            if d is None:
+                c, cpp = env("MTG12_CLANG") or shutil.which("clang"), env("MTG12_CLANGXX") or shutil.which("clang++")
+            else:
+                c, cpp = os.path.join(d, "clang" + exe), os.path.join(d, "clang++" + exe)
+            if first([c]) and first([cpp]) and (self.clang_version(c) or 0) >= 18:
+                self.clang, self.clang_pp = c, cpp
+                break
+        self.git = shutil.which("git")
+        self.nvk = env("MTG12_NVK_SDK") or ""
+        # devkitPro's installer sets DEVKITPRO to its MSYS path (/opt/devkitpro), which CMake on Windows cannot
+        # use (and Git Bash turns into a path under Git's folder): take the first candidate that really has it.
+        candidates = [env("DEVKITPRO"), "C:/devkitPro", "/opt/devkitpro"]
+        if os.name == "nt":
+            candidates = [c for c in candidates if c and not c.startswith("/")]
+        devkit = "C:/devkitPro"
+        for c in candidates:
+            if c and os.path.isdir(os.path.join(c, "devkitA64")):
+                devkit = c.replace("\\", "/")
+                break
         self.devkitpro = devkit
         if os.path.isdir(devkit):
-            os.environ['DEVKITPRO'] = devkit
+            os.environ["DEVKITPRO"] = devkit
+        if self.clang:
+            os.environ["MTG12_CLANG"] = self.clang  # tools/build_asset_pack.py compiles its hash helper with it
+        self.uam = os.path.join(devkit, "tools", "bin", "uam" + exe)
+        # PC-side builds: the chosen CMake and Ninja first, and no MSYS2 folder (devkitPro's MSYS2 puts its own
+        # ninja/cmake/sh on the PATH, and subprojects that look them up there break).
+        key = next((k for k in self.host_env if k.upper() == "PATH"), "PATH")
+        parts = [p for p in self.host_env.get(key, "").split(os.pathsep)
+                 if p and not is_msys(p + "/") and "/msys64/" not in p.replace("\\", "/").lower()]
+        first_dirs = [os.path.dirname(x) for x in (self.ninja, self.cmake, self.clang) if x]
+        self.host_env[key] = os.pathsep.join(first_dirs + parts)
+
         if sys.version_info < (3, 8):
-            self.missing['python'] = 'Python 3.8 or newer (this is %d.%d)' % sys.version_info[:2]
+            self.missing["python"] = "Python 3.8 or newer (this is %d.%d)" % sys.version_info[:2]
+        if not self.git:
+            self.missing["git"] = "git"
+        if not self.vs_dir and os.name == "nt":
+            self.missing["msvc"] = "Visual Studio Build Tools with the C++ workload"
         if not self.cmake:
-            self.missing['cmake'] = ('CMake 3.25+ (https://cmake.org/download/, or the Visual Studio Build Tools)')
+            self.missing["cmake"] = "CMake (not the one of MSYS2/devkitPro)"
         if not self.ninja:
-            self.missing['ninja'] = ('Ninja (with the Visual Studio Build Tools, or https://ninja-build.org/)')
-        if not self.clang or not self.clang_pp:
-            self.missing['clang'] = ('LLVM clang 20+ on the PATH (https://releases.llvm.org/) for the code generator and the PC build')
-        if not self.bash:
-            self.missing['bash'] = ('bash (Git for Windows, or the MSYS2 that comes with devkitPro) for tools/deko3d_build_tools.sh')
-        if not os.path.isdir(devkit):
-            self.missing['devkitpro'] = ('devkitPro with devkitA64 and libnx (https://devkitpro.org/wiki/Getting_Started); set DEVKITPRO if it is not in C:/devkitPro')
+            self.missing["ninja"] = "Ninja (not the one of MSYS2/devkitPro)"
+        if not self.clang:
+            self.missing["clang"] = "LLVM clang 18 or newer"
+        gcc = os.path.join(devkit, "devkitA64", "bin", "aarch64-none-elf-gcc" + exe)
+        parts = [gcc, os.path.join(devkit, "libnx", "lib", "libnx.a"),
+                 os.path.join(devkit, "libnx", "lib", "libdeko3d.a"), self.uam,
+                 os.path.join(devkit, "tools", "bin", "elf2nro" + exe)]
+        if not all(os.path.isfile(p) for p in parts):
+            self.missing["devkitpro"] = ("devkitPro with devkitA64, libnx, deko3d and uam (found: %s)"
+                                         % (devkit if os.path.isdir(devkit) else "nothing"))
         try:
             import PIL  # noqa: F401
             import numpy  # noqa: F401
             import xxhash  # noqa: F401
             import zstandard  # noqa: F401
         except ImportError:
-            self.missing['pillow'] = ('Pillow, numpy, xxhash and zstandard (py -m pip install Pillow numpy xxhash zstandard)')
-        if not self.nvk or not os.path.isdir(self.nvk):
-            print('   (no NVK SDK: fine, this port draws with deko3d and links no Vulkan driver)')
+            self.missing["pillow"] = "the Python packages Pillow, numpy, xxhash and zstandard"
+
+    def show_toolchain(self):
+        for label, value in (("vs", self.vs_dir), ("cmake", self.cmake), ("ninja", self.ninja), ("clang", self.clang),
+                             ("git", self.git), ("devkitPro", self.devkitpro), ("python", sys.executable)):
+            self.say("   %-10s %s" % (label, value or "(missing)"))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        prog="install.py", description="Build the Nintendo Switch folder of a Magic Duels port from your own game "
-                                      "files. Nothing of the game is part of this repository.",
+        prog="install.py", description="Build the Nintendo Switch folder of Magic 2012 from your own game files. "
+                                      "Nothing of the game is part of this repository.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Example: python install/install.py --game mtg12 --xex default.xex --xexp default.xexp "
-               "--data <game folder> --dlc <DLC folder> --out out")
-    ap.add_argument("--game", default="mtg12", help="which game (install/games/<game>.json); mtg12")
-    ap.add_argument("--xex", help="your default.xex")
+        epilog="Usually you only double-click build.bat. See README.md.")
+    ap.add_argument("--game", default="mtg12", help=argparse.SUPPRESS)
+    ap.add_argument("--input", default=DEFAULT_INPUT, help="folder with your game files (default: input/)")
+    ap.add_argument("--out", default=DEFAULT_OUT, help="output folder (default: output/)")
+    ap.add_argument("--settings", default=SETTINGS, help="name/author/icon settings file (default: settings.ini)")
+    ap.add_argument("--name", help="name shown in the Homebrew Menu (overrides settings.ini)")
+    ap.add_argument("--author", help="author shown in the Homebrew Menu (overrides settings.ini)")
+    ap.add_argument("--icon", help="icon image, any size (PNG/JPG); default: input/icon.png or .jpg")
+    ap.add_argument("--xex", help="your default.xex (instead of searching input/)")
     ap.add_argument("--xexp", help="the Title Update's default.xexp")
-    ap.add_argument("--data", help="the folder with your game files (Data_Core.wad, Movies, ...)")
+    ap.add_argument("--data", help="folder with your extracted game files (Data_Core.wad, Movies, ...)")
     ap.add_argument("--tu", help="folder with the Title Update's Update001.wad, if it is not with --data")
-    ap.add_argument("--dlc", help="folder with the DLC packages (optional; searched recursively)")
-    ap.add_argument("--out", default=os.path.join(os.path.dirname(REPO), "mtg12-output"), help="output folder outside the repository (default: ../mtg12-output)")
-    ap.add_argument("--stage", help="staging folder for the game files (default: <out>/stage)")
+    ap.add_argument("--dlc", help="folder with the DLC packages (with --data; searched recursively)")
+    ap.add_argument("--stage", help="work folder (default: <out>/work)")
     ap.add_argument("--sdk", help="SDK source tree (default: sdk/ in this repository)")
-    ap.add_argument("--thirdparty", help="folder containing plume, uam, imgui and reblue-XenosRecomp")
-    ap.add_argument("--icon", help="your NRO icon; converted to 256x256 JPEG locally")
-    ap.add_argument("--spirv-cross-source", help="SPIRV-Cross sources for the host shader tools")
-    ap.add_argument("--jobs", type=int, default=8, help="parallel compile jobs for the NRO (default: 8)")
+    ap.add_argument("--thirdparty", help="local folder with plume, uam, imgui and reblue-XenosRecomp "
+                                         "(default: downloaded to deps/)")
+    ap.add_argument("--spirv-cross-source", help="local SPIRV-Cross sources (default: downloaded to deps/)")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 1),
+                    help="parallel compile jobs (default: number of CPU threads - 1)")
     ap.add_argument("--dry-run", action="store_true", help="print the steps and their commands, run nothing")
     ap.add_argument("--only", help="run only these steps (comma separated)")
     ap.add_argument("--skip", help="run every step but these")
+    ap.add_argument("--redo", help="run these steps again even if they finished (comma separated, or 'all')")
     ap.add_argument("--list-steps", action="store_true", help="print the steps and exit")
+    ap.add_argument("--check", action="store_true", help="only check the programs and the game files")
     args = ap.parse_args(argv)
 
     if args.list_steps:
@@ -594,32 +1090,70 @@ def main(argv=None):
         return 0
     if not os.path.isfile(os.path.join(GAMES, args.game + ".json")):
         ap.error("no install/games/%s.json (the games this installer knows)" % args.game)
+    names = [name for name, _ in STEP_HELP]
+    for option in ("only", "skip", "redo"):
+        values = {s.strip() for s in (getattr(args, option) or "").split(",") if s.strip()} - {"all"}
+        if values - set(names):
+            ap.error("unknown steps in --%s: %s" % (option, ", ".join(sorted(values - set(names)))))
 
+    work = os.path.abspath(args.stage or os.path.join(args.out, "work"))
+    if os.name == "nt" and not args.dry_run:
+        # The compilers write object files whose names repeat the whole source path: past ~260 characters
+        # devkitA64's GCC cannot open them, and it does not handle non-English letters in paths either.
+        if len(work) > 75:
+            raise SystemExit("This folder's path is too long for the compilers (%d characters):\n  %s\n"
+                             "Move the whole folder somewhere short, for example C:\\m12-nx, and run it again."
+                             % (len(work), work))
+        if any(ord(c) > 127 for c in work):
+            raise SystemExit("This folder's path has letters the compilers cannot handle:\n  %s\n"
+                             "Move the whole folder somewhere with a plain path, for example C:\\m12-nx, "
+                             "and run it again." % work)
     inst = Installer(args)
+    if not args.dry_run:
+        os.makedirs(inst.out, exist_ok=True)
+        sys.stdout = Tee(sys.stdout, os.path.join(inst.out, "build.log"))
+    print("")
+    print("=" * 78)
+    print(inst.game["title"] + "  ->  " + inst.sd)
     inst.find_toolchain()
-    print(inst.game['title'] + ' -> ' + inst.sd)
+    inst.show_toolchain()
     if args.dry_run:
-        print('(dry run: nothing is written)')
+        print("(dry run: nothing is written)")
 
-    steps = [name for name, _ in STEP_HELP]
+    steps = names
     if args.only:
-        wanted = [s.strip() for s in args.only.split(',') if s.strip()]
+        wanted = {s.strip() for s in args.only.split(",")}
         steps = [s for s in steps if s in wanted]
     if args.skip:
-        skip = [s.strip() for s in args.skip.split(',') if s.strip()]
+        skip = {s.strip() for s in args.skip.split(",")}
         steps = [s for s in steps if s not in skip]
-    needed = ['python'] + sorted(set(k for s in steps for k in STEP_TOOLS.get(s, ())))
+    if args.check:
+        steps = ["verify"]
+        needed = ["python"] + sorted(set(k for s in names for k in STEP_TOOLS.get(s, ())))
+        ok = inst.ask_missing(needed)
+        inst.do_verify()
+        print("")
+        print("everything is ready" if ok else "programs are missing (see above)")
+        return 0
+    needed = ["python"] + sorted(set(k for s in steps for k in STEP_TOOLS.get(s, ())))
     inst.ask_missing(needed)
 
-    if any(name in steps for name in ("stage", "icons", "lua", "assemble")) and "verify" not in steps:
-        inst.do_verify()
-    unknown = set((args.only or "").split(",")) - {""} - {name for name, _ in STEP_HELP}
-    if unknown:
-        ap.error("unknown steps: " + ", ".join(sorted(unknown)))
-    handlers = {"verify": inst.do_verify, "stage": inst.do_stage, "icons": inst.do_icons,
+    redo = {s.strip() for s in (args.redo or "").split(",") if s.strip()}
+    if "all" in redo:
+        redo = set(names)
+    handlers = {"deps": inst.do_deps, "verify": inst.do_verify, "stage": inst.do_stage, "icons": inst.do_icons,
                 "lua": inst.do_lua, "pack": inst.do_pack, "codegen": inst.do_codegen,
                 "shaders": inst.do_shaders, "nro": inst.do_nro, "assemble": inst.do_assemble}
+    needs_files = {"stage", "icons", "lua", "assemble"}
+    if any(s in steps for s in needs_files) and "verify" not in steps:
+        inst.do_verify()
+    inst.sync_sources()
     for name in steps:
+        if name in RESUMABLE and name not in redo and inst.is_done(name):
+            if name != "pack" or all(os.path.isfile(p) for p in inst.pack_outputs()):
+                print("")
+                print("== %s: already done (use --redo %s to repeat it)" % (name, name))
+                continue
         handlers[name]()
     print("")
     print("done" if not args.dry_run else "dry run finished: nothing was written")
@@ -627,4 +1161,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nstopped. Run the installer again to continue where it stopped.")
+        sys.exit(130)

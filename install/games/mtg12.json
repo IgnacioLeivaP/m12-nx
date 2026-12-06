@@ -52,6 +52,11 @@
     "sha256": "008cf5ee0740acf71289023b3201b1ea3959b66853f89da1b08ab0283a23bfb4",
     "size": 545050624
   },
+  "tu_package": {
+    "label": "the Title Update #3 package",
+    "sha256": "e76643beb48b19963a242b53c07ab26904987e4390eabd69f5287d23ff881095",
+    "size": 2322432
+  },
   "dlc_packages": [
     {
       "id": 1,

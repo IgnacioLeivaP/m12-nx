@@ -13,10 +13,10 @@ Nothing of the game itself is listed here, because nothing of the game is in thi
 | [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) by Tom Clay, with portions of [Xenia](https://xenia.jp) (Ben Vanik and the Xenia contributors) | the code generator (PowerPC to C++), the Xbox 360 kernel and runtime, GPU command processing, virtual file system | BSD-3-Clause (the SDK's own `LICENSE` is kept in `sdk/`) | Yes. The fork this port builds against is in `sdk/` and is documented in `sdk/README.md`; it is distributed under the same BSD-3-Clause with all upstream and third-party copyright notices kept intact. |
 | Horizon (Switch) layer of the SDK | guest memory, exception handling, threading, input, audio, presentation, clocks | BSD-3-Clause as part of the SDK fork | Yes. It lives in `sdk/src`, `sdk/include` and `sdk/switch_compat`; the Horizon layer is by StevenSND, as stated in `sdk/README.md`. |
 | [reNut](https://github.com/masterspike52/reNut) by masterspike52, in banjo-nx's Switch port of it | `app/src/renut_engine`: the Direct3D-level renderer (the game's Direct3D calls drawn directly) | reuse and redistribution in this port permitted by its author (written permission, confirmed) | Yes. The author's permission to redistribute `app/src/renut_engine` is confirmed; a license text is not attached, so the author's terms prevail. |
-| [plume](https://github.com/renderbag/plume) by renderbag and contributors, with banjo-nx's deko3d back end | the rendering layer Renut draws through (deko3d on the Switch) | MIT | Yes. Not distributed here (`--thirdparty`), so its `LICENSE` must be kept when it is copied next to a build. |
-| [uam](https://github.com/devkitPro/uam) by fincs, with code imported from Mesa | the deko3d shader compiler | zlib (own code) and MIT (the code imported from Mesa) | Yes. Same as plume: supplied with `--thirdparty`. |
-| [XenosRecomp](https://github.com/hedge-dev/XenosRecomp) by hedge-dev and contributors, in Renut's version | the shader translator (Xenos microcode to HLSL/SPIR-V) | MIT | Yes. Same as plume: supplied with `--thirdparty`. |
-| [Dear ImGui](https://github.com/ocornut/imgui) by Omar Cornut | the overlay Renut draws | MIT | Yes. Same as plume: supplied with `--thirdparty`. |
+| [plume](https://github.com/renderbag/plume) by renderbag and contributors, with banjo-nx's deko3d back end | the rendering layer Renut draws through (deko3d on the Switch) | MIT | Yes. Downloaded by the installer from [renut-nx 1.0.0](https://github.com/ChanseyIsTheBest/renut-nx) (`tools/fetch_thirdparty.py`); the port's changes to six of its files are in `install/thirdparty_overlay/plume/`, under the same MIT license. |
+| [uam](https://github.com/devkitPro/uam) by fincs, with code imported from Mesa | the deko3d shader compiler | zlib (own code) and MIT (the code imported from Mesa) | Yes. Downloaded like plume; the port's change to one Mesa file is in `install/thirdparty_overlay/uam/`. |
+| [XenosRecomp](https://github.com/hedge-dev/XenosRecomp) by hedge-dev and contributors, in Renut's version | the shader translator (Xenos microcode to HLSL/SPIR-V) | MIT | Yes. Downloaded like plume. Its DirectX Shader Compiler binaries come from Microsoft's [DXC v1.9.2607 release](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2607) (University of Illinois/NCSA license) and are never stored here. |
+| [Dear ImGui](https://github.com/ocornut/imgui) by Omar Cornut | the overlay Renut draws | MIT | Yes. Downloaded like plume. |
 
 The application scaffolding and build tools also derive from peggle1-nx/peggle2-nx
 (ChanseyIsTheBest) and NFSMW Recompiled (madelrandel-blip), under GPL-3.0.
@@ -46,7 +46,7 @@ The small ones are copied here with their license file. The large ones have a pu
 
 | Library | License | Upstream |
 |---|---|---|
-| FFmpeg (libavcodec, libavutil: the XMA audio decoder) | LGPL-2.1-or-later, configured without GPL parts. The SDK tree modifies a few files (`fft_template.c`, `mdct_template.c`, its `config.h` and the codec list); that stays in the fetched tree, not here. | <https://github.com/FFmpeg/FFmpeg> |
+| FFmpeg (libavcodec, libavutil: the XMA audio decoder) | LGPL-2.1-or-later, configured without GPL parts. This fork changes five of its files, which are kept here under the same LGPL-2.1-or-later and win over the download: `config.h` and the new `config_switch_aarch64.h` (the Switch build) and `config_masseffect_wmv3.h` (WMV3 decoder), and `libavcodec/fft_template.c` / `mdct_template.c` (a cache of the cosine tables, same output). Each change is marked "Fork addition". The codec lists are in `sdk/thirdparty/ffmpeg-overlay/`. | <https://github.com/FFmpeg/FFmpeg> |
 | glslang | BSD-3-Clause and others (see its `LICENSE.txt`) | <https://github.com/KhronosGroup/glslang> |
 | SPIRV-Tools, SPIRV-Headers, Vulkan-Headers, Vulkan-Loader, MoltenVK | Apache-2.0 (SPIRV-Headers and Vulkan-Headers also MIT) | <https://github.com/KhronosGroup> |
 | Vulkan Memory Allocator | MIT | <https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator> |
@@ -66,7 +66,7 @@ The small ones are copied here with their license file. The large ones have a pu
 |---|---|
 | [deko3d](https://github.com/devkitPro/deko3d) by fincs (devkitPro) | zlib |
 | [libnx](https://github.com/switchbrew/libnx) and the devkitA64 runtime (newlib, libstdc++) | ISC; newlib and the GCC runtime licenses |
-| [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) (built by `tools/deko3d_build_tools.sh`) | Apache-2.0 |
+| [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) (tag `vulkan-sdk-1.3.296.0`, downloaded to `deps/` and built by the installer) | Apache-2.0 |
 | [Pillow](https://python-pillow.org) (the tools' image handling) | MIT-CMU |
 | [numpy](https://numpy.org) (the icon tool reads the alpha channel with it) | BSD-3-Clause |
 | [xxhash](https://pypi.org/project/xxhash/) (Python binding, the tools) | BSD-2-Clause |

@@ -486,7 +486,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     target_link_options(mtg12 PRIVATE "LINKER:-Map=${CMAKE_BINARY_DIR}/mtg12.map")
     # The homebrew menu's entry: name, author, version and icon (app/icon.jpg, 256x256 JPEG, when the project has one).
     set(MTG12_VERSION "1.0.0" CACHE STRING "NRO display version" FORCE)
-    # The icon is the user's: `install.py --icon <imagen>` copies it to out/icon.jpg before configuring. An
+    # The icon is the user's: `install.py --icon <image>` copies it to out/icon.jpg before configuring. An
     # app/icon.jpg in the tree (never committed) wins; without either, the NRO is built with no icon at all.
     set(_mtg12_icon "")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg")
@@ -496,9 +496,12 @@ if(REXGLUE_PLATFORM_SWITCH)
     elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../out/icon_dev.jpg")
         set(_mtg12_icon ICON "${CMAKE_CURRENT_SOURCE_DIR}/../out/icon_dev.jpg")
     endif()
+    # Name and author are the user's choice too (settings.ini, `install.py --name/--author`).
+    set(MTG12_NRO_NAME "Magic 2012" CACHE STRING "Name shown in the Homebrew Menu")
+    set(MTG12_NRO_AUTHOR "Nispero" CACHE STRING "Author shown in the Homebrew Menu")
     rexglue_switch_add_nro(mtg12
-        NAME "Magic 2012"
-        AUTHOR "Nispero"
+        NAME "${MTG12_NRO_NAME}"
+        AUTHOR "${MTG12_NRO_AUTHOR}"
         VERSION "${MTG12_VERSION}"
         ${_mtg12_icon})
 endif()

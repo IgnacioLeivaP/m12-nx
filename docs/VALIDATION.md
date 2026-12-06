@@ -1,33 +1,50 @@
 # Validation of the public source release
 
-Prepared and checked on 2026-11-17. The development port was previously played on
-Nintendo Switch. These checks concern the newly separated source distribution.
+## v1.1 — complete installation from scratch (2026-12-06)
+
+A fresh clone of this repository, with the Xbox 360 packages copied unmodified into `input/`
+(base XBLA package, Title Update #3 package, five DLC packages, a `.zip` that must be ignored and
+an `icon.png`), built with `build.bat` from a plain `cmd.exe`. Every dependency was downloaded by
+`tools/fetch_thirdparty.py`; nothing came from the development tree.
+
+Toolchain: Windows 11, Visual Studio 2022 Build Tools (its CMake 3.31.6, Ninja and clang
+19.1.5), devkitPro (devkitA64, libnx, deko3d, uam), Python 3.9, Git for Windows.
 
 | Check | Result |
 |---|---|
-| Python syntax, installer help and complete dry run | Passed |
-| Base XEX, TU patch, data WADs, five DLC packages | SHA256 verification passed |
-| Main carousel and content-enumeration patches | Byte-identical to the development port's tested files |
-| Settings wrapper | Passed host Lua 5.1 tests with original instructions after binary-container conversion: original callbacks/reset retained; new controls and commands work |
-| Button variants | PS and Switch each contain 209 entries, matching the tested variants' paths; all 179 original TU entries remain byte-identical |
-| Shader extraction from base and TU WADs | 425 distinct containers; no invalid containers found |
-| Fresh code generation from user XEX/TU | Passed; worker backoff applied and repeat run is idempotent |
-| Switch configuration and full NRO compilation/link | Passed with devkitA64 GCC 15.2.0, Ninja, 6 jobs, LTO off |
-| NRO metadata | Magic 2012 / Nispero / 1.0.0, checked from the NRO asset section |
-| Complete installer from an empty PC/work tree | Not run |
-| Console playthrough of this newly built NRO and Settings wrapper | Not run |
+| Packages found in `input/` by SHA-256, game and TU extracted, `.zip` reported and ignored | Passed |
+| Downloaded plume/uam/imgui/XenosRecomp + overlay, compared with the tree the port was built and played with | Identical (2751 files) |
+| Downloaded SPIRV-Cross compared with the copy used for the port | Identical (4412 files) |
+| Downloaded SDK libraries + this repository's FFmpeg files, compared with the earlier validated tree | Identical (except editor caches) |
+| Button icons, menu scripts, asset pack | Passed; carousel and content-enumeration scripts byte-identical to the tested console build |
+| Code generation from the user's XEX/TU, worker backoff | Passed |
+| Shaders: SPIRV-Cross build, extraction, translation, deko3d package | Passed: 496 shaders, 431 byte-identical to the tested build |
+| Switch NRO compile and link, SD folder and SHA256 manifest | Passed (`READY`) |
+| NRO metadata from `settings.ini` and `input/icon.png` | Passed: name, author, version and square-cropped icon read back from the NRO |
+| Changing name (with ñ/accents), author and icon, then running `build.bat` again | Passed: only the NRO is relinked (about 5 minutes); UTF-8 name read back |
+| Resuming after failures (each fixed problem re-run without repeating finished steps) | Passed |
 
-The build used the public application and SDK source, a fresh generated game tree,
-and complete locally available external dependencies. The host generator, shader tools,
-and shader release cache came from the working development environment. This validates
-compilation and linkage of the prepared source; it does not certify the automatic host
-tool/dependency bootstrap or a freshly translated shader package.
+Problems found and fixed by this test (all present in v1.0.0): missing FFmpeg fork files
+(`#error "no config"` on Switch), undocumented `--thirdparty` sources, a shader-tool script that
+needed an MSYS2 clang64 that devkitPro does not install, the asset pack's missing output folder and
+`fnv64.c`, the SDK taking the port repository's Git tags as its own version, PC builds without the
+Visual Studio environment, a MinGW clang or MSYS2 ninja being picked from `PATH`, and `rexglue.exe`
+looked for in the wrong folder.
 
-Publication packaging runs both `tools/check_clean.py` (including original-file SHA256
-comparisons) and `tools/check_includes.py` and aborts if either fails. The release ZIP
-contains only the source distribution and installer. No generated NRO, shaders, data
-pack, original Lua, DLC or game art is included.
+## Known gaps
 
-The new Settings wrapper and geometrically generated icons preserve the tested menu
-operations and texture coverage but still need a visual test on hardware. No console
-delivery was performed as part of preparing this source release.
+- **Six runtime vertex shaders.** The development build also contains six vertex shaders that the
+  game only creates while it runs (captured on PC; they are not stored in the XEX, the WADs or the
+  DLC). A fresh installation does not have them. Their visible effect on Switch is not known yet.
+- The asset pack omits the XBLA store images (`0001.png`, `BoxArt.png`, ...), which the game does
+  not read.
+- The new Settings wrapper (`menus.help_options.settings.basic.lua`) and this NRO have not been
+  played on hardware yet.
+- Built with Visual Studio's clang 19; the current official LLVM release was not tried.
+
+## v1.0.0 (2026-11-17)
+
+The first release was checked piece by piece (hashes, menu patches, icon variants, shader
+extraction, code generation, NRO link) with host tools, shaders and dependencies from the
+development environment; a complete installation from an empty tree was not run, and it would
+have failed for the reasons above.
