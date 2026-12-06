@@ -12,9 +12,9 @@ generates everything that is made from your game (the recompiled code, the shade
 scripts, the data pack), compiles the NRO and writes output/switch/mtg12-nx/, the folder you copy to the SD card.
 
 If it stops (no network, a missing tool, the PC was turned off), fix the problem and run it again: finished steps
-are not repeated. Changing the name, author or icon in settings.ini and running it again only rebuilds the NRO.
+are not repeated. Changing the name or icon in settings.ini and running it again only rebuilds the NRO.
 
-Advanced options (see --help): --input, --out, --name, --author, --icon, --xex/--xexp/--data/--tu/--dlc to give
+Advanced options (see --help): --input, --out, --name, --icon, --xex/--xexp/--data/--tu/--dlc to give
 the files one by one, --thirdparty/--spirv-cross-source/--sdk for local dependency copies, --only/--skip, --redo,
 --dry-run, --list-steps, --check.
 """
@@ -46,7 +46,7 @@ STEP_HELP = [
     ("pack", "pack the game folder into game_root.nxpack + game_root.nxidx"),
     ("codegen", "build the ReXGlue code generator and translate default.xex to C++"),
     ("shaders", "make deko3d_glsl.bin and Renut's shader cache from the game's shaders"),
-    ("nro", "compile mtg12.nro for the Switch, with your name, author and icon"),
+    ("nro", "compile mtg12.nro for the Switch, with your name and icon"),
     ("assemble", "build the SD card folder"),
 ]
 # Steps whose result is kept in the work folder: they are skipped when they already finished.
@@ -745,10 +745,11 @@ class Installer:
 
     # --- 8. nro --------------------------------------------------------------------------------------------------
     def nro_identity(self):
-        """Name, author and icon of the homebrew menu entry: command line, then settings.ini, then defaults."""
+        """Name and icon of the homebrew menu entry (command line, then settings.ini, then defaults) and its
+        author, which is always Nispero."""
         settings = read_settings(self.args.settings)
         name = self.args.name or settings.get("name") or "Magic 2012"
-        author = self.args.author or settings.get("author") or "Nispero"
+        author = "Nispero"
         icon = self.args.icon or settings.get("icon") or ""
         if icon and not os.path.isabs(icon):
             icon = os.path.join(os.path.dirname(os.path.abspath(self.args.settings)), icon)
@@ -804,7 +805,7 @@ class Installer:
         defines = ["-DMTG12_NATIVE_RENDERER=OFF", "-DMTG12_RENUT_RENDERER=ON", "-DMTG12_RENUT_PORT_SHADERS=OFF",
                    "-DMTG12_RENUT_RELEASE_SHADERS=ON", "-DMTG12_SWITCH_LTO=OFF", "-DMTG12_PGO=",
                    "-DREXSDK_DIR=" + self.sdk, "-DREXGLUE_SWITCH_NVK_SDK=" + (self.nvk or ""),
-                   "-DMTG12_NRO_NAME=" + name, "-DMTG12_NRO_AUTHOR=" + author]
+                   "-DMTG12_NRO_NAME=" + name]
         cmd = [self.cmake, "-S", os.path.join(self.root, "app"), "-B", build, "-G", "Ninja",
                "-DCMAKE_BUILD_TYPE=Release",
                "-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(self.root, "tools", "switch", "cmake",
@@ -1059,9 +1060,8 @@ def main(argv=None):
     ap.add_argument("--game", default="mtg12", help=argparse.SUPPRESS)
     ap.add_argument("--input", default=DEFAULT_INPUT, help="folder with your game files (default: input/)")
     ap.add_argument("--out", default=DEFAULT_OUT, help="output folder (default: output/)")
-    ap.add_argument("--settings", default=SETTINGS, help="name/author/icon settings file (default: settings.ini)")
+    ap.add_argument("--settings", default=SETTINGS, help="name/icon settings file (default: settings.ini)")
     ap.add_argument("--name", help="name shown in the Homebrew Menu (overrides settings.ini)")
-    ap.add_argument("--author", help="author shown in the Homebrew Menu (overrides settings.ini)")
     ap.add_argument("--icon", help="icon image, any size (PNG/JPG); default: input/icon.png or .jpg")
     ap.add_argument("--xex", help="your default.xex (instead of searching input/)")
     ap.add_argument("--xexp", help="the Title Update's default.xexp")

@@ -22,6 +22,7 @@ Toolchain: Windows 11, Visual Studio 2022 Build Tools (its CMake 3.31.6, Ninja a
 | Switch NRO compile and link, SD folder and SHA256 manifest | Passed (`READY`) |
 | NRO metadata from `settings.ini` and `input/icon.png` | Passed: name, author, version and square-cropped icon read back from the NRO |
 | Changing name (with ñ/accents), author and icon, then running `build.bat` again | Passed: only the NRO is relinked (about 5 minutes); UTF-8 name read back |
+| The author is fixed (2026-12-06): `settings.ini` has no author line and an old `author = ...` line is ignored | Passed: `build.bat` relinked the NRO and every language entry of its NACP reads `Nispero` |
 | Resuming after failures (each fixed problem re-run without repeating finished steps) | Passed |
 
 Problems found and fixed by this test (all present in v1.0.0): missing FFmpeg fork files

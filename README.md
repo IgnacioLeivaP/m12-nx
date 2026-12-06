@@ -74,9 +74,9 @@ Files you already extracted also work (`default.xex`, `Data_Core.wad`, `default.
 checked by its SHA-256; modified copies are rejected. The exact hashes are in
 [install/games/mtg12.json](install/games/mtg12.json).
 
-### 4. Optional: name, author and icon
+### 4. Optional: name and icon
 
-Open `settings.ini` with Notepad to change the name and author shown in the Homebrew Menu,
+Open `settings.ini` with Notepad to change the name shown in the Homebrew Menu (the author is always Nispero),
 or the path of the icon. The icon is cropped to a square and resized for you. You can
 change them later and run `build.bat` again: only the NRO is rebuilt, in a few minutes.
 
@@ -114,7 +114,7 @@ pick Magic 2012 in the Homebrew Menu. From the Album it does not get enough memo
 ## Advanced use
 
 `build.bat` runs `py -3 install\install.py` and passes its arguments on. Useful options:
-`--check` (only check programs and files), `--name`, `--author`, `--icon`, `--input`,
+`--check` (only check programs and files), `--name`, `--icon`, `--input`,
 `--out`, `--jobs N`, `--redo <step>` and `--list-steps`; see `--help`. Technical details
 of every step: [docs/BUILD.md](docs/BUILD.md).
 

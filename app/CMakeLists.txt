@@ -496,12 +496,11 @@ if(REXGLUE_PLATFORM_SWITCH)
     elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../out/icon_dev.jpg")
         set(_mtg12_icon ICON "${CMAKE_CURRENT_SOURCE_DIR}/../out/icon_dev.jpg")
     endif()
-    # Name and author are the user's choice too (settings.ini, `install.py --name/--author`).
+    # The name is the user's choice too (settings.ini, `install.py --name`); the author is always Nispero.
     set(MTG12_NRO_NAME "Magic 2012" CACHE STRING "Name shown in the Homebrew Menu")
-    set(MTG12_NRO_AUTHOR "Nispero" CACHE STRING "Author shown in the Homebrew Menu")
     rexglue_switch_add_nro(mtg12
         NAME "${MTG12_NRO_NAME}"
-        AUTHOR "${MTG12_NRO_AUTHOR}"
+        AUTHOR "Nispero"
         VERSION "${MTG12_VERSION}"
         ${_mtg12_icon})
 endif()
